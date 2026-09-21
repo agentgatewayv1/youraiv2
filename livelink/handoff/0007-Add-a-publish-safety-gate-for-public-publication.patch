@@ -1,0 +1,735 @@
+From 307129172198f21f636c7cae5fa88b5b8659ef8b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Sep 2026 05:47:25 +0000
+Subject: [PATCH] Add a publish-safety gate for public publication
+
+A public publish is irreversible: after it the bundle is readable by anyone
+with the link. The only check today is the CLI's containsSecret regex, which
+runs on the user's machine and whose own README says it cannot find every
+secret. This judges the bundle server-side when public publication is
+requested, and stops the publish on a probable live credential until a person
+has seen what was found.
+
+Code finds candidates for free (known credential shapes, assignment-shaped
+values, and opaque tokens with high entropy and mixed character classes),
+then a TypeSafe System One call judges only redacted candidates: a Choice for
+what each value is and a Score for how damaging exposure would be, plus one
+bundle Noul for personal or client-confidential records. Every question is
+independent over the same state, so one parallel request covers them all. A
+candidate never leaves the process whole; AGENTS.md forbids credentials in
+model prompts, and a gate that leaked what it checked would be the leak.
+
+Policy is code, kept apart from the judgments: blocking at p(live_secret)
+>= 0.6 with exposure >= 1, warning at 0.25, personal data warns and never
+blocks. A blocking outcome returns 403 PUBLISH_SAFETY_REVIEW with redacted
+findings and the existing confirmUrl; a person clears it by publishing again
+with acknowledgedSafetyDigest set to the digest they were shown, so an
+acknowledgement cannot clear findings nobody saw. An unavailable gate never
+blocks a publish and says so rather than letting silence imply a clean result.
+
+Behind LIVE_LINK_PUBLISH_SAFETY_ENABLED, default off, no credential
+configured, no migration, no new job system, additive contract field only.
+Verified on Node 24.21: 32 new tests, workspace typecheck, eslint with zero
+warnings, 1,235 unit tests and both production builds. No live provider call
+has been made; precision and recall, the DPA question and the credential are
+the gates on flipping the flag. See docs/plans/PUBLISH_SAFETY_GATE.md.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017twst4MFpEXdY2hjihXFdf
+---
+ docs/plans/PUBLISH_SAFETY_GATE.md        | 194 ++++++++++++++++++
+ packages/contracts/src/index.ts          |   2 +-
+ packages/core/src/artifacts.ts           |   9 +
+ packages/core/src/publish-safety.test.ts | 184 +++++++++++++++++
+ packages/core/src/publish-safety.ts      | 247 +++++++++++++++++++++++
+ 5 files changed, 635 insertions(+), 1 deletion(-)
+ create mode 100644 docs/plans/PUBLISH_SAFETY_GATE.md
+ create mode 100644 packages/core/src/publish-safety.test.ts
+ create mode 100644 packages/core/src/publish-safety.ts
+
+diff --git a/docs/plans/PUBLISH_SAFETY_GATE.md b/docs/plans/PUBLISH_SAFETY_GATE.md
+new file mode 100644
+index 0000000..e548c80
+--- /dev/null
++++ b/docs/plans/PUBLISH_SAFETY_GATE.md
+@@ -0,0 +1,194 @@
++# Publish-safety gate for public publication
++
++Status: source complete behind `LIVE_LINK_PUBLISH_SAFETY_ENABLED=false`, no credential
++configured, no hosted change. Flipping the flag needs the precision measurement and the
++funding decision below. Not on the DROP_A_LINK critical path; it does not gate beta.
++
++## Purpose
++
++A public publish is the one-way door in this product: after it, the bundle is readable by
++anyone with the link, and revoking does not un-read it. Today the only check is
++`containsSecret` in the CLI, a regex whose own README says detection "is conservative and
++cannot find every secret", and which runs on the user's machine where a determined agent
++can simply not run it. After this change the server judges the bundle at the moment public
++publication is requested, and a probable live credential stops the publish until a person
++has seen what was found.
++
++## Scope
++
++### Included
++
++- Server-side review on `audience==='public'` only, before the publication pointer moves.
++- Code-first candidate extraction; a model judges only redacted candidates.
++- A blocking outcome that a person clears by publishing again with the digest they saw.
++- Honest `unavailable` states: flag off, no credential, provider error, timeout, bad body.
++
++### Excluded
++
++- `owner` and `recipients` audiences. Those are reversible and already people-scoped.
++- Blocking on the personal-data judgment. A public team page is a legitimate publish and
++  this judgment cannot distinguish one from a leaked client list.
++- Any change to the CLI, to delivery, to the publish SQL, or to `containsSecret`. The CLI
++  check stays as a fast local courtesy; this is the authoritative one.
++- Scanning binaries. Jev is text only; images and fonts are skipped.
++
++## Current state
++
++`publishArtifact` in `packages/core/src/artifacts.ts` is the single funnel for every
++publish, dashboard and agent. It parses `publishSchema`, then calls `live_publish` or
++`live_publish_guarded`. `PUBLIC_REQUIRES_DASHBOARD_CONFIRMATION` already sends an agent's
++public publish to a person via `confirmUrl`, so a human confirmation surface exists.
++`packages/core/src/validation.ts` validates format, size, signature and integrity, never
++content sensitivity.
++
++## Target state
++
++`packages/core/src/publish-safety.ts`, called from `publishArtifact`:
++
++1. **Stage one, code, free.** Walk the manifest's text files and document blocks. Collect
++   candidates from three detectors: known credential shapes (private key headers, `ll_`,
++   `sk-`/`gh*_`/`github_pat_`/`xox*-`/`AKIA`, JWT), assignment-shaped
++   `something_key = "value"`, and opaque tokens of 24+ characters with Shannon entropy
++   ≥ 3.6 bits/char **and** at least two of lower/upper/digit. Cap at 24, deduplicated by
++   path, line and value, keeping whichever detector supplied an assignment name.
++   No candidates and no readable text means no model call and no cost.
++2. **Redact.** A candidate becomes `sk_l…[58 chars]…wX` plus its length, character set,
++   assignment name and surrounding text with the value itself replaced. `AGENTS.md`
++   forbids putting credentials in model prompts, and a gate that leaked what it was
++   checking would be the leak.
++3. **Stage two, one request.** Per candidate a **Choice** (`live_secret` /
++   `placeholder_or_example` / `public_identifier` / `not_sensitive`) and a **Score** over
++   three ordered exposure levels; plus one bundle **Noul** for personal or
++   client-confidential records, over a tag-stripped sample with candidates removed. Every
++   question is independent over the same state, so they go in one parallel call.
++4. **Policy in code.** Blocking when `p(live_secret) ≥ 0.6` **and** `exposure ≥ 1`.
++   Warning at `p(live_secret) ≥ 0.25`, or personal-data `noul ≥ 0.7`. Raw judgments are
++   returned unmodified, so changing a threshold needs no new inference.
++
++## User-visible workflow
++
++Clean bundle: nothing changes; no added latency beyond one bounded call, and none at all
++when stage one finds nothing.
++
++Blocking finding: `403 PUBLISH_SAFETY_REVIEW`, "This looks like it contains a live
++credential. Open the project on live.link to review what was found, then publish again to
++confirm." Details carry the redacted findings, their paths and lines, and `confirmUrl`.
++The publication is untouched. The person removes the value and publishes again, or
++publishes again with `acknowledgedSafetyDigest` set to the digest they were shown. The
++digest covers each finding's id, severity and kind, so acknowledging one set cannot clear
++a later, different one, the same way `expectedPublicationRevision` binds a publish to the
++revision it reviewed.
++
++Gate unavailable: the publish proceeds. Nobody may claim the gate ran when it did not.
++
++## API and events
++
++`publishSchema` gains optional `acknowledgedSafetyDigest` (64 hex characters, nullable).
++Additive: every existing caller, including the published CLI, is unaffected. No new route,
++no migration, no new job system. The call is a bounded synchronous validation step like
++Turnstile siteverify, not durable AI work, so it stays out of Workflows and the operation
++ledger.
++
++## Validation
++
++`pnpm exec vitest run packages/core/src/publish-safety.test.ts` — 32 tests, all passing on
++Node 24.21:
++
++- Candidate extraction: finds a planted key with its assignment name and line; ignores
++  hyphenated property names, prose-shaped tokens, low-entropy repetition and short values;
++  still finds a mixed-class value of the same length; still surfaces a named assignment
++  whose value looks like words; reads document blocks; skips binaries; caps the list.
++- Redaction: the full value appears in neither the questions, the bundle sample, nor the
++  serialized provider request. This is the test that matters most.
++- Request shape: one Choice and one Score per candidate plus one bundle Noul, one call,
++  pinned model, criteria keys exactly as documented.
++- Policy: blocks a probable live secret with real exposure; warns in the middle band;
++  warns when a probable secret could not hurt in public; clears a cleared judgment; never
++  blocks on personal data alone; ignores an unparseable answer instead of guessing.
++- Digest: order-independent, changes when a finding appears.
++- Failure: 401, 403, 422, 429, 529, 500, network error, timeout and malformed body each
++  return `unavailable` with a distinct reason and never throw; flag off and missing
++  credential call nothing.
++
++Repository checks on this branch: workspace typecheck, `eslint . --max-warnings 0`,
++1,235 unit tests in 105 files, and both production builds pass.
++
++Measured on real content (93 KB YourAI landing page, request size to estimated tokens at
++4 chars/token, Jev 1.13 at $0.042 per Mtok input, output free):
++
++| Bundle | Candidates | Questions | Request | Cost | 1,000 publishes |
++| --- | --: | --: | --: | --: | --: |
++| Small demo page | 0 | 1 | 815 chars | $0.000009 | $0.01 |
++| Real 93 KB landing page | 0 | 1 | 4,769 chars | $0.000050 | $0.05 |
++| Same page, planted Stripe live key | 1 | 3 | 7,014 chars | $0.000074 | $0.07 |
++
++Not yet done, and required before the flag flips:
++
++- **No live call has been made.** There is no `TYPESAFE_API_KEY` in any environment. Every
++  provider path is exercised through an injected fetcher against the documented contract.
++- **Precision is unmeasured.** A false `live_secret` on a clean bundle blocks a legitimate
++  publish. Run the gate in shadow mode over real published bundles, count false positives
++  and false negatives, and set the two thresholds from that data before enabling. The
++  numbers in this document are starting points, not validated thresholds.
++- **Recall is bounded by stage one.** A secret the three detectors miss is never judged.
++  Measure that separately from model error.
++
++## Security and privacy review
++
++Credential stays server-side; the module reads `TYPESAFE_API_KEY` from the environment and
++never returns or logs it. `redirect:'error'` on the request; an 8-second timeout;
++responses parsed with Zod and rejected when unrecognized. Candidate values are redacted
++before leaving the process, proven by test. Findings returned to the caller carry only
++redacted values, paths and lines. Per TypeSafe's published data handling, Jev is not
++trained on customer requests, and zero data retention is an enterprise term; sending
++customer content to a third party is a DPA question for Melade to settle before enabling,
++and is the reason the sample is tag-stripped and capped at 4,000 characters.
++
++Failure is open by design. Blocking every publish during a vendor outage would be a worse
++product than an honestly-reported ungated publish. The tradeoff is explicit: a secret can
++reach a public link while the gate is unavailable, exactly as it can today.
++
++## Rollout and rollback
++
++1. Merge with the flag absent. Nothing changes; `reviewPublicPublish` returns
++   `unavailable: SAFETY_DISABLED` and calls nothing.
++2. Settle the DPA question and the credential. Add `TYPESAFE_API_KEY` as a server-only
++   secret on the management project; it is never needed by delivery or the CLI.
++3. Shadow mode on preview: enable the flag, record outcomes, publish nothing on the
++   result. Collect the precision and recall numbers above.
++4. Set thresholds from that data, pin the model ID that was measured, enable in
++   production.
++
++Rollback is removing the flag. No migration, no data, no pointer to reverse.
++
++## Decision log
++
++| Date | Decision | Reason | Alternatives |
++|---|---|---|---|
++| 2026-09-21 | Server-side, not in the CLI | The CLI is public and dependency-free; a client-side gate needs a shared credential and can be skipped | Ship it in `go`; rejected |
++| 2026-09-21 | Public audience only | Only public is irreversible; gating private drafts costs money on work that never ships | Gate every publish; rejected |
++| 2026-09-21 | Candidates redacted before the call | `AGENTS.md` forbids credentials in model prompts | Send raw candidates; rejected outright |
++| 2026-09-21 | Code recall then model precision | Whole-bundle judgment does not fit 32k state and costs on every publish; the SDE cascade shapes it this way | One question over the bundle; rejected |
++| 2026-09-21 | Fail open, report `unavailable` | A vendor outage must not block publishing, and silence must not imply a clean result | Fail closed; rejected |
++| 2026-09-21 | Acknowledgement bound to a findings digest | A blanket override would clear findings nobody saw | A boolean `--force`; rejected |
++| 2026-09-21 | Pinned `jev-1.13.0`, not `jev-latest` | Thresholds are tuned per model version and an alias moves underneath them | Track the alias; rejected |
++| 2026-09-21 | Synchronous call, no operation record | Bounded validation, not durable AI work; `AGENTS.md` forbids a second job system | Route through Workflows; rejected as disproportionate |
++
++## Surprises and discoveries
++
++Entropy alone flagged two candidates on a clean 93 KB page, both long hyphenated CSS
++property names. Requiring two of lower/upper/digit removed both and kept every real key
++shape; the regression test pins that case with the measured example.
++
++Jev's pricing makes the funding invariant a non-issue at this volume: the whole gate is
++about $0.05 per thousand public publishes, against the approved $100 monthly subsidy.
++That is worth re-checking against TypeSafe's current published price before enabling, not
++taken from this document.
++
++## Outcome and remaining work
++
++Shipped behind a flag: extraction, redaction, question construction, the provider call
++with every failure path, policy composition, the digest, the wiring, 32 tests and this
++plan. Open: a live call, the precision and recall measurement, the DPA decision, the
++credential, and the dashboard surface that renders findings on the confirmation screen
++(currently the API returns them and `confirmUrl` points at the existing screen).
+diff --git a/packages/contracts/src/index.ts b/packages/contracts/src/index.ts
+index 5153942..744384f 100644
+--- a/packages/contracts/src/index.ts
++++ b/packages/contracts/src/index.ts
+@@ -15,7 +15,7 @@ export const brandSchema = z.object({name:z.string().max(80),color:z.string().re
+ export const manifestSchema = z.object({schemaVersion:z.literal(1),kind:artifactKindSchema,title:z.string().trim().min(1).max(120),description:z.string().max(500).default(''),entrypoint:z.string().default('index.html'),files:z.array(fileSchema).max(30).default([]),blocks:z.array(documentBlockSchema).max(100).default([]),brand:brandSchema.optional()});
+ export const createArtifactSchema = z.object({title:z.string().trim().min(1).max(120),kind:artifactKindSchema,idempotencyKey:z.string().min(8).max(100).optional()});
+ export const finalizeSchema = z.object({continuity:continuitySchema.optional().describe("Complete private source package for this exact version. Omission records no package; older source is never inherited."),requestId:z.string().uuid().optional().describe("Exact taken change request being fulfilled. Preserve through retries; closed or revoked request authority cannot save."),manifest:manifestSchema,baseVersionId:z.string().uuid().nullable(),idempotencyKey:z.string().min(8).max(100)});
+-export const publishSchema = z.object({versionId:z.string().uuid(),slug:z.string().min(3).max(48).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).refine(value => !isReservedSlug(value), 'This link name is reserved.'),audience:audienceSchema,recipients:z.array(z.email()).max(50).default([]),expiresAt:z.iso.datetime().nullable().default(null),expectedPublishedVersionId:z.string().uuid().nullable(),expectedPublicationRevision:z.number().int().min(0).max(2147483647).nullable().optional()});
++export const publishSchema = z.object({versionId:z.string().uuid(),slug:z.string().min(3).max(48).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).refine(value => !isReservedSlug(value), 'This link name is reserved.'),audience:audienceSchema,recipients:z.array(z.email()).max(50).default([]),expiresAt:z.iso.datetime().nullable().default(null),expectedPublishedVersionId:z.string().uuid().nullable(),expectedPublicationRevision:z.number().int().min(0).max(2147483647).nullable().optional(),acknowledgedSafetyDigest:z.string().regex(/^[a-f0-9]{64}$/).nullable().optional()});
+ // Stage C (docs/plans/SHARE_BUTTON_WORKSPACE.md): what a project is, who edits it, and the requests it queues for them.
+ export const artifactLabelSchema = z.enum(['document', 'app', 'website', 'tour']);
+ export const agentKeySchema = z.string().regex(/^(cred|grant):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+diff --git a/packages/core/src/artifacts.ts b/packages/core/src/artifacts.ts
+index d654539..2dae0f5 100644
+--- a/packages/core/src/artifacts.ts
++++ b/packages/core/src/artifacts.ts
+@@ -4,6 +4,7 @@ import { z } from 'zod';
+ import { finalizeSchema, publishSchema, createArtifactSchema, artifactKindSchema, artifactLabelSchema, audienceSchema, manifestSchema, type Artifact, type ArtifactVersion, type Publication, type Workspace, type VersionSummary, type Writer, brandSchema } from '@live-link/contracts';
+ import { hasAuthProof, type AuthProof } from './auth-proof';
+ import { ApiFailure, throwDatabaseError } from './errors';
++import { publishSafetyEnabled, reviewPublicPublish, safetyReviewFailure } from './publish-safety';
+ import { validateContinuity } from './continuity';
+ import { validateManifest } from './validation';
+ const versionRow=z.object({id:z.string(),artifact_id:z.string(),number:z.number(),manifest:manifestSchema,created_at:z.string()});
+@@ -98,6 +99,14 @@ export async function publishArtifact(supabase:SupabaseClient,args:ActorContext&
+  const input=publishSchema.parse(args.input);input.recipients=[...new Set(input.recipients.map(email=>email.toLowerCase().trim()))].sort();
+  if(input.audience!=='recipients') input.recipients=[];
+  const guarded=input.expectedPublicationRevision!==undefined;
++ // A public publish is the one-way door, so the safety gate runs only here, before the
++ // pointer moves. An unavailable gate never blocks a publish; the caller is told it did
++ // not run rather than being left to assume it did.
++ if(input.audience==='public'&&publishSafetyEnabled()){
++  const {manifest}=await getVersion(supabase,{...args,versionId:input.versionId});
++  const review=await reviewPublicPublish(manifest);
++  if(review.status==='review'&&input.acknowledgedSafetyDigest!==review.digest) throw safetyReviewFailure(review,confirmUrl(args.artifactId,input));
++ }
+  // p_surface exists only once the Stage C migration is applied; callers pass a surface only then.
+  const {error}=await supabase.rpc(guarded?'live_publish_guarded':'live_publish',{...(guarded?{p_expected_publication_revision:input.expectedPublicationRevision,p_auth_session_id:args.authSessionId??null,p_agent_credential_id:args.agentCredentialId??null,...(args.surface===undefined?{}:{p_surface:args.surface})}:{}),p_actor_id:args.userId,p_workspace_id:args.workspaceId,p_artifact_id:args.artifactId,p_version_id:input.versionId,p_slug:input.slug,p_audience:input.audience,p_recipients:input.recipients,p_expires_at:input.expiresAt,p_expected_version_id:input.expectedPublishedVersionId,p_trace_id:args.traceId});
+  try{throwDatabaseError(error);}catch(failure){
+diff --git a/packages/core/src/publish-safety.test.ts b/packages/core/src/publish-safety.test.ts
+new file mode 100644
+index 0000000..b5fb15d
+--- /dev/null
++++ b/packages/core/src/publish-safety.test.ts
+@@ -0,0 +1,184 @@
++import { describe, expect, it, vi } from 'vitest';
++import type { ArtifactManifest } from '@live-link/contracts';
++import { SAFETY_POLICY, buildQuestions, callSafetyProvider, classify, findCandidates, findingsDigest, personalDataSample, redact, reviewPublicPublish, type SafetyCandidate } from './publish-safety';
++
++const LIVE_KEY='sk-proj-A9fKqZ2mWvR7tLbN4xEyH3pQ6sD8gJ1cV5nM0aU2iO7rT4wX';
++const app=(content:string,path='index.html',mediaType='text/html'):ArtifactManifest=>({schemaVersion:1,kind:'app',title:'Demo',description:'',entrypoint:'index.html',files:[{path,mediaType,content,encoding:'utf8'}],blocks:[]});
++const choice=(live:number,rest='not_sensitive')=>({type:'choice',choice:live>=0.5?'live_secret':rest,probabilities:{live_secret:live,placeholder_or_example:0,public_identifier:0,[rest]:1-live},confidence:Math.abs(live-0.5)*2});
++const score=(value:number)=>({type:'score',score:value,probabilities:{'0':0,'1':0,'2':1},confidence:0.9});
++const answersFor=(candidates:SafetyCandidate[],live:number,exposure:number)=>Object.fromEntries(candidates.flatMap(c=>[[`kind_${c.id}`,choice(live)],[`exposure_${c.id}`,score(exposure)]]));
++const ok=(answers:Record<string,unknown>)=>({ok:true,status:200,json:async()=>({model:'jev-1.13.0',answers,usage:{input_tokens:1200,output_tokens:0}})}) as unknown as Response;
++
++// Stubs stay in place until the awaited work finishes; the credential is read after
++// an await inside the provider call.
++async function enabled<T>(run:()=>T|Promise<T>):Promise<T>{
++ vi.stubEnv('LIVE_LINK_PUBLISH_SAFETY_ENABLED','true');
++ vi.stubEnv('TYPESAFE_API_KEY','ts-test-key');
++ try {return await run();} finally {vi.unstubAllEnvs();}
++}
++
++describe('stage one finds candidates in code, for free', () => {
++ it('finds a planted key, its assignment name and its line, and skips ordinary copy', () => {
++  const candidates=findCandidates(app(`<script>\n const apiKey="${LIVE_KEY}";\n</script>\n<p>Hello, world. A little happiness, shared with one link.</p>`));
++  expect(candidates).toHaveLength(1);
++  expect(candidates[0]).toMatchObject({path:'index.html',line:2,identifier:'apiKey',length:LIVE_KEY.length});
++  expect(candidates[0].charset).toBe('lower+upper+digits+symbols(-)');
++ });
++ it('leaves long hyphenated property names and prose-shaped tokens alone', () => {
++  // Measured against the real YourAI landing page: these were the only two candidates
++  // an entropy-only rule produced on a clean 93 KB document.
++  expect(findCandidates(app('<style>a{-webkit-border-horizontal-spacing: 4px;-webkit-border-vertical-spacing: 4px}</style>','app.css','text/css'))).toHaveLength(0);
++  expect(findCandidates(app('<p>unsubscribe-from-these-notifications</p>'))).toHaveLength(0);
++ });
++ it('still finds a mixed-class value of the same length', () => {
++  expect(findCandidates(app('<p>aB3dEf7hJk2mNp5qRs8tUv1w</p>'))).toHaveLength(1);
++ });
++ it('still surfaces a named assignment even when its value looks like words', () => {
++  const candidates=findCandidates(app('<script>const api_key="correct-horse-battery-staple";</script>'));
++  expect(candidates).toHaveLength(1);
++  expect(candidates[0].identifier).toBe('api_key');
++ });
++ it('leaves low-entropy repetition and short values alone', () => {
++  expect(findCandidates(app('<p>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</p><p>token: abc</p>'))).toHaveLength(0);
++ });
++ it('reads document blocks and skips binary files', () => {
++  const manifest:ArtifactManifest={schemaVersion:1,kind:'document',title:'D',description:'',entrypoint:'index.html',
++   files:[{path:'logo.png',mediaType:'image/png',content:Buffer.from([137,80,78,71,13,10,26,10]).toString('base64'),encoding:'base64'}],
++   blocks:[{type:'markdown',text:`db_password="${LIVE_KEY}"`}]};
++  const candidates=findCandidates(manifest);
++  expect(candidates).toHaveLength(1);
++  expect(candidates[0].path).toBe('__document_blocks');
++ });
++ it('caps the candidate list so one pathological file cannot inflate a request', () => {
++  const lines=Array.from({length:SAFETY_POLICY.maxCandidates+15},(_,i)=>`const key${i}="sk-proj-${i}fKqZ2mWvR7tLbN4xEyH3pQ6sD8gJ1cV5"`).join('\n');
++  expect(findCandidates(app(lines,'app.js','text/javascript'))).toHaveLength(SAFETY_POLICY.maxCandidates);
++ });
++});
++
++describe('no candidate value ever leaves this process', () => {
++ it('redacts to a prefix, a length and a suffix', () => {
++  expect(redact(LIVE_KEY)).toBe(`sk-p…[${LIVE_KEY.length} chars]…wX`);
++  expect(redact('abc')).toBe('ab…[3 chars]');
++ });
++ it('keeps the whole secret out of the serialized request and out of the bundle sample', () => {
++  const manifest=app(`<script>const apiKey="${LIVE_KEY}";</script><p>Contact sales@example.com</p>`);
++  const candidates=findCandidates(manifest);
++  const sample=personalDataSample(manifest,candidates);
++  const body=JSON.stringify(buildQuestions(candidates,sample));
++  expect(body).not.toContain(LIVE_KEY);
++  expect(body).not.toContain(LIVE_KEY.slice(6));
++  expect(sample).not.toContain(LIVE_KEY);
++  expect(body).toContain('sk-p…[');
++ });
++ it('sends no candidate value through the provider call either', async () => {
++  const manifest=app(`<script>const apiKey="${LIVE_KEY}";</script>`);
++  const candidates=findCandidates(manifest);
++  let sent='';
++  const fetcher=vi.fn(async (_url:unknown,init:RequestInit|undefined)=>{sent=String(init?.body);return ok(answersFor(candidates,0.9,2));}) as unknown as typeof fetch;
++  await enabled(()=>reviewPublicPublish(manifest,fetcher));
++  expect(sent).not.toContain(LIVE_KEY);
++  expect(JSON.parse(sent).model).toBe(SAFETY_POLICY.model);
++ });
++});
++
++describe('the request matches the documented contract', () => {
++ it('asks one Choice and one Score per candidate plus one bundle Noul, all in one call', () => {
++  const manifest=app(`<script>const apiKey="${LIVE_KEY}";const other_secret="${LIVE_KEY.slice(0,40)}";</script><p>Readable copy for the sample.</p>`);
++  const candidates=findCandidates(manifest);
++  const questions=buildQuestions(candidates,personalDataSample(manifest,candidates)) as Record<string,{type:string;criteria:unknown}>;
++  expect(candidates).toHaveLength(2);
++  expect(Object.keys(questions)).toHaveLength(candidates.length*2+1);
++  expect(questions[`kind_${candidates[0].id}`].type).toBe('choice');
++  expect(Object.keys(questions[`kind_${candidates[0].id}`].criteria as object)).toEqual(['live_secret','placeholder_or_example','public_identifier','not_sensitive']);
++  expect(questions[`exposure_${candidates[0].id}`].type).toBe('score');
++  expect(questions[`exposure_${candidates[0].id}`].criteria).toHaveLength(3);
++  expect(questions.personal_data.type).toBe('noul');
++ });
++ it('omits the bundle question when there is no readable text to judge', () => {
++  expect(buildQuestions([],'')).toEqual({});
++ });
++});
++
++describe('policy is code, and lives apart from the judgments', () => {
++ const candidates=findCandidates(app(`<script>const apiKey="${LIVE_KEY}";</script>`));
++ it('blocks a probable live secret with real exposure', () => {
++  const findings=classify(candidates,answersFor(candidates,0.9,2));
++  expect(findings).toHaveLength(1);
++  expect(findings[0]).toMatchObject({severity:'blocking',kind:'live_secret',path:'index.html',line:1});
++ });
++ it('warns rather than blocks in the middle band', () => {
++  expect(classify(candidates,answersFor(candidates,0.4,2))[0].severity).toBe('warning');
++ });
++ it('warns rather than blocks when a probable secret could not hurt in public', () => {
++  expect(classify(candidates,answersFor(candidates,0.9,0))[0].severity).toBe('warning');
++ });
++ it('says nothing when the judgment clears it', () => {
++  expect(classify(candidates,answersFor(candidates,0.05,0))).toEqual([]);
++ });
++ it('never blocks on the bundle personal-data judgment alone', () => {
++  const findings=classify([],{personal_data:{type:'noul',noul:0.95}});
++  expect(findings).toHaveLength(1);
++  expect(findings[0].severity).toBe('warning');
++ });
++ it('ignores an answer it cannot parse instead of guessing', () => {
++  expect(classify(candidates,{[`kind_${candidates[0].id}`]:{type:'choice'},[`exposure_${candidates[0].id}`]:score(2)})).toEqual([]);
++ });
++});
++
++describe('an acknowledgement is bound to the findings a person saw', () => {
++ const finding=(id:string,severity:'blocking'|'warning')=>({id,path:'index.html',line:1,identifier:null,redacted:'x',kind:'live_secret' as const,secretProbability:0.9,kindConfidence:0.8,exposure:2,severity});
++ it('does not depend on ordering', () => {
++  expect(findingsDigest([finding('a','blocking'),finding('b','warning')])).toBe(findingsDigest([finding('b','warning'),finding('a','blocking')]));
++ });
++ it('changes when a new finding appears, so an old acknowledgement cannot clear it', () => {
++  expect(findingsDigest([finding('a','blocking')])).not.toBe(findingsDigest([finding('a','blocking'),finding('c','blocking')]));
++ });
++});
++
++describe('the gate fails open and says so', () => {
++ const manifest=app(`<script>const apiKey="${LIVE_KEY}";</script>`);
++ const reasons:[number,string][]=[[401,'SAFETY_PROVIDER_AUTH'],[403,'SAFETY_PROVIDER_AUTH'],[422,'SAFETY_PROVIDER_REJECTED'],[429,'SAFETY_PROVIDER_RATE_LIMITED'],[529,'SAFETY_PROVIDER_RATE_LIMITED'],[500,'SAFETY_PROVIDER_UNAVAILABLE']];
++ it.each(reasons)('reports %i as %s without throwing', async (status, reason) => {
++  const fetcher=(async()=>({ok:false,status,json:async()=>({})})) as unknown as typeof fetch;
++  const review=await enabled(()=>reviewPublicPublish(manifest,fetcher));
++  expect(review).toMatchObject({status:'unavailable',reason,digest:null,findings:[]});
++ });
++ it('reports a network failure or timeout as unavailable', async () => {
++  const fetcher=(async()=>{throw new Error('aborted');}) as unknown as typeof fetch;
++  expect(await enabled(()=>reviewPublicPublish(manifest,fetcher))).toMatchObject({status:'unavailable',reason:'SAFETY_PROVIDER_UNAVAILABLE'});
++ });
++ it('reports an unrecognized response body as malformed rather than clear', async () => {
++  const fetcher=(async()=>({ok:true,status:200,json:async()=>({answers:{}})})) as unknown as typeof fetch;
++  expect(await enabled(()=>reviewPublicPublish(manifest,fetcher))).toMatchObject({status:'unavailable',reason:'SAFETY_PROVIDER_MALFORMED'});
++ });
++ it('is unavailable, not clear, while the flag is off, and calls nothing', async () => {
++  const fetcher=vi.fn() as unknown as typeof fetch;
++  expect(await reviewPublicPublish(manifest,fetcher)).toMatchObject({status:'unavailable',reason:'SAFETY_DISABLED'});
++  expect(fetcher).not.toHaveBeenCalled();
++ });
++ it('is unavailable when no credential is configured', async () => {
++  vi.stubEnv('LIVE_LINK_PUBLISH_SAFETY_ENABLED','true');
++  vi.stubEnv('TYPESAFE_API_KEY','');
++  try {expect(await callSafetyProvider({q:{}})).toEqual({ok:false,reason:'SAFETY_NOT_CONFIGURED'});}
++  finally {vi.unstubAllEnvs();}
++ });
++});
++
++describe('a clean bundle costs nothing', () => {
++ it('calls no model when code finds no candidate and there is no text to sample', async () => {
++  const fetcher=vi.fn() as unknown as typeof fetch;
++  const manifest:ArtifactManifest={schemaVersion:1,kind:'file',title:'F',description:'',entrypoint:'logo.png',
++   files:[{path:'logo.png',mediaType:'image/png',content:Buffer.from([137,80,78,71,13,10,26,10]).toString('base64'),encoding:'base64'}],blocks:[]};
++  expect(await enabled(()=>reviewPublicPublish(manifest,fetcher))).toMatchObject({status:'clear',findings:[],evaluated:0});
++  expect(fetcher).not.toHaveBeenCalled();
++ });
++ it('returns review with a digest when a blocking finding stands', async () => {
++  const manifest=app(`<script>const apiKey="${LIVE_KEY}";</script>`);
++  const candidates=findCandidates(manifest);
++  const fetcher=(async()=>ok(answersFor(candidates,0.95,2))) as unknown as typeof fetch;
++  const review=await enabled(()=>reviewPublicPublish(manifest,fetcher));
++  expect(review.status).toBe('review');
++  expect(review.digest).toMatch(/^[a-f0-9]{64}$/);
++  expect(review.usage).toEqual({inputTokens:1200,outputTokens:0});
++ });
++});
+diff --git a/packages/core/src/publish-safety.ts b/packages/core/src/publish-safety.ts
+new file mode 100644
+index 0000000..3481163
+--- /dev/null
++++ b/packages/core/src/publish-safety.ts
+@@ -0,0 +1,247 @@
++import { createHash } from 'node:crypto';
++import { z } from 'zod';
++import type { ArtifactManifest } from '@live-link/contracts';
++import { ApiFailure } from './errors';
++import { decodeFile } from './validation';
++
++// Thresholds are this policy's, not the model's. They decide what a judgment MEANS
++// for a one-way door, and must be re-measured on real publishes before the flag
++// flips, and again on any model change. The model ID is pinned for that reason:
++// an alias can move underneath tuned thresholds.
++export const SAFETY_POLICY=Object.freeze({
++ model:'jev-1.13.0',
++ blockSecretProbability:0.6,
++ blockExposureScore:1,
++ warnSecretProbability:0.25,
++ warnPersonalProbability:0.7,
++ maxCandidates:24,
++ contextChars:120,
++ sampleChars:4000,
++ timeoutMs:8000,
++});
++const SECRET_KINDS=Object.freeze(['live_secret','placeholder_or_example','public_identifier','not_sensitive'] as const);
++const EXPOSURE_LEVELS=Object.freeze([
++ 'Harmless in public. A public identifier, a documentation placeholder, an obvious dummy value, or ordinary content that only looks random.',
++ 'Unwanted in public but recoverable. A test or sandbox credential, an internal identifier, or a private note with no direct access value.',
++ 'Damaging and hard to undo. A working credential, key or password that would give a stranger access to an account, database, mailbox or paid service.',
++] as const);
++export type SecretKind=typeof SECRET_KINDS[number];
++export type SafetyCandidate={id:string;path:string;line:number;identifier:string|null;redacted:string;length:number;charset:string;context:string};
++export type SafetyFinding={id:string;path:string;line:number;identifier:string|null;redacted:string;kind:SecretKind;secretProbability:number;kindConfidence:number;exposure:number;severity:'blocking'|'warning'};
++export type SafetyUsage={inputTokens:number;outputTokens:number};
++export type SafetyFound<S extends 'review'|'warn'>={status:S;digest:string;findings:SafetyFinding[];model:string;usage:SafetyUsage;evaluated:number};
++export type SafetyReview=
++ |{status:'clear';digest:null;findings:[];model:string|null;usage:SafetyUsage|null;evaluated:number}
++ |SafetyFound<'review'>
++ |SafetyFound<'warn'>
++ |{status:'unavailable';digest:null;findings:[];reason:SafetyUnavailableReason;model:null;usage:null;evaluated:number};
++export type SafetyUnavailableReason='SAFETY_DISABLED'|'SAFETY_NOT_CONFIGURED'|'SAFETY_PROVIDER_AUTH'|'SAFETY_PROVIDER_REJECTED'|'SAFETY_PROVIDER_RATE_LIMITED'|'SAFETY_PROVIDER_UNAVAILABLE'|'SAFETY_PROVIDER_MALFORMED';
++
++export function publishSafetyEnabled(){return process.env.LIVE_LINK_PUBLISH_SAFETY_ENABLED==='true';}
++export function publishSafetyConfigured(){return !!process.env.TYPESAFE_API_KEY;}
++
++const TEXT_TYPES=new Set(['text/html','text/css','text/javascript','application/javascript','application/json','text/plain','text/markdown','text/csv','image/svg+xml']);
++// Recall-first shapes. Stage one over-collects on purpose; the judgment decides.
++const KNOWN_SHAPE=/-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\bll_[A-Za-z0-9_-]{16,}|\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA)[A-Za-z0-9_-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
++const ASSIGNED=/(?:^|[^A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_-]{2,40}?(?:key|secret|token|password|passwd|pwd|credential|auth|dsn|conn(?:ection)?[_-]?string)[A-Za-z0-9_-]{0,20})\s*[=:]\s*["'`]?([A-Za-z0-9_+/=:.@~-]{8,})/gi;
++const OPAQUE=/\b[A-Za-z0-9_+/=-]{24,}\b/g;
++
++function entropy(value:string){
++ const counts=new Map<string,number>();
++ for(const character of value) counts.set(character,(counts.get(character)??0)+1);
++ let bits=0;
++ for(const count of counts.values()){const p=count/value.length;bits-=p*Math.log2(p);}
++ return bits;
++}
++function classes(value:string){return Number(/[a-z]/.test(value))+Number(/[A-Z]/.test(value))+Number(/[0-9]/.test(value));}
++function charset(value:string){
++ const parts:string[]=[];
++ if(/[a-z]/.test(value)) parts.push('lower');
++ if(/[A-Z]/.test(value)) parts.push('upper');
++ if(/[0-9]/.test(value)) parts.push('digits');
++ const symbols=value.replace(/[A-Za-z0-9]/g,'');
++ if(symbols) parts.push(`symbols(${[...new Set(symbols)].sort().join('')})`);
++ return parts.join('+')||'empty';
++}
++/** Keeps a recognizable prefix and suffix and destroys the rest. A candidate never
++ *  leaves this process whole: the engineering contract forbids sending a credential
++ *  to any model, and a gate that leaked what it was checking would be the leak. */
++export function redact(value:string){
++ const clean=value.replace(/\s+/g,' ').trim();
++ if(clean.length<=8) return `${clean.slice(0,2)}…[${clean.length} chars]`;
++ return `${clean.slice(0,4)}…[${clean.length} chars]…${clean.slice(-2)}`;
++}
++function textOf(manifest:ArtifactManifest){
++ const files:{path:string;text:string}[]=[];
++ for(const file of manifest.files){
++  if(!TEXT_TYPES.has(file.mediaType)) continue;
++  try {files.push({path:file.path,text:decodeFile(file).toString('utf8')});}catch {/* Validation already reported an undecodable file; scanning is not the place to re-raise. */}
++ }
++ if(manifest.blocks.length) files.push({path:'__document_blocks',text:JSON.stringify(manifest.blocks)});
++ return files;
++}
++
++/** Stage one: code finds candidates for free. No candidates, no model call, no cost. */
++export function findCandidates(manifest:ArtifactManifest):SafetyCandidate[] {
++ const found=new Map<string,SafetyCandidate>();
++ for(const file of textOf(manifest)){
++  const lines=file.text.split('\n');
++  for(let index=0;index<lines.length;index++){
++   const line=lines[index];
++   if(line.length>4096) continue;
++   const hits:{value:string;identifier:string|null}[]=[];
++   for(const match of line.matchAll(KNOWN_SHAPE)) hits.push({value:match[0],identifier:null});
++   for(const match of line.matchAll(ASSIGNED)) hits.push({value:match[2],identifier:match[1]});
++   // Entropy alone admits long hyphenated CSS property names and similar prose-shaped
++   // tokens. A credential mixes character classes; a word does not. The named and
++   // assignment-shaped detectors above are unaffected by this.
++   for(const match of line.matchAll(OPAQUE)) if(entropy(match[0])>=3.6&&classes(match[0])>=2) hits.push({value:match[0],identifier:null});
++   for(const hit of hits){
++    const key=`${file.path}:${index+1}:${hit.value}`;
++    const seen=found.get(key);
++    // Several detectors can match the same value on the same line. Keep the richest
++    // record: the assignment name is the strongest context the judgment gets.
++    if(seen){if(!seen.identifier&&hit.identifier) seen.identifier=hit.identifier;continue;}
++    const at=line.indexOf(hit.value);
++    const before=line.slice(Math.max(0,at-SAFETY_POLICY.contextChars),at);
++    const after=line.slice(at+hit.value.length,at+hit.value.length+SAFETY_POLICY.contextChars);
++    found.set(key,{
++     id:createHash('sha256').update(key).digest('hex').slice(0,16),
++     path:file.path,line:index+1,identifier:hit.identifier,
++     redacted:redact(hit.value),length:hit.value.length,charset:charset(hit.value),
++     context:`${before}‹candidate›${after}`.replace(/\s+/g,' ').trim(),
++    });
++   }
++  }
++ }
++ return [...found.values()].sort((a,b)=>a.path.localeCompare(b.path)||a.line-b.line||a.id.localeCompare(b.id)).slice(0,SAFETY_POLICY.maxCandidates);
++}
++/** A readable sample for the bundle-level question, with every candidate removed first. */
++export function personalDataSample(manifest:ArtifactManifest,candidates:SafetyCandidate[]){
++ const redactions=new Set(candidates.map(candidate=>candidate.redacted));
++ let sample='';
++ for(const file of textOf(manifest)){
++  if(sample.length>=SAFETY_POLICY.sampleChars) break;
++  let text=file.text.replace(KNOWN_SHAPE,'‹redacted›').replace(OPAQUE,value=>entropy(value)>=3.6?'‹redacted›':value);
++  text=text.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi,' ').replace(/<[^>]{1,200}>/g,' ').replace(/\s+/g,' ').trim();
++  if(text) sample+=`\n[${file.path}] ${text.slice(0,SAFETY_POLICY.sampleChars-sample.length)}`;
++ }
++ for(const redaction of redactions) sample=sample.split(redaction).join('‹redacted›');
++ return sample.trim();
++}
++
++export function buildQuestions(candidates:SafetyCandidate[],sample:string){
++ const questions:Record<string,unknown>={};
++ for(const candidate of candidates){
++  questions[`kind_${candidate.id}`]={
++   type:'choice',
++   instructions:{
++    candidate:{path:candidate.path,line:candidate.line,assigned_to:candidate.identifier,value_redacted:candidate.redacted,value_length:candidate.length,value_charset:candidate.charset,surrounding_text:candidate.context},
++    question:'The value at `candidate` was found in a file about to be published at a public web address. Its middle characters are hidden; judge it from its position, name, length, character set and surrounding text. What kind of value is it?',
++   },
++   criteria:{
++    live_secret:'A real, currently usable credential: an API key, access token, private key, database password or connection string that would let a stranger act as this account.',
++    placeholder_or_example:'A stand-in that grants nothing: documentation sample, obvious dummy such as your-api-key-here, XXXX padding, or a value from a public example or test fixture.',
++    public_identifier:'A value meant to be public: a publishable or client-side key, an analytics or project ID, a content hash, a cache-busting string, a minified identifier or encoded asset data.',
++    not_sensitive:'None of the above. Ordinary content, markup, copy or data that merely looks random.',
++   },
++  };
++  questions[`exposure_${candidate.id}`]={
++   type:'score',
++   instructions:{
++    candidate:{path:candidate.path,line:candidate.line,assigned_to:candidate.identifier,value_redacted:candidate.redacted,value_length:candidate.length,value_charset:candidate.charset,surrounding_text:candidate.context},
++    question:'If the file containing `candidate` became readable by anyone with the link, how damaging would exposing this value be?',
++   },
++   criteria:[...EXPOSURE_LEVELS],
++  };
++ }
++ if(sample) questions.personal_data={
++  type:'noul',
++  instructions:{content:sample,question:'Does `content` contain personal or client-confidential records that a publisher would not knowingly put at a public web address?'},
++  criteria:{
++   true:'Identifiable private records about people or clients: contact lists, client or patient names with their matters or conditions, employee or payroll data, private correspondence, internal financials, or similar material gathered for private use.',
++   false:'Content intended for an audience: marketing copy, product or documentation text, a public team or contact page, sample or clearly fictional data, or an app with no personal records in it.',
++  },
++ };
++ return questions;
++}
++
++const choiceAnswer=z.object({type:z.literal('choice'),choice:z.string(),probabilities:z.record(z.string(),z.number()),confidence:z.number()});
++const scoreAnswer=z.object({type:z.literal('score'),score:z.number(),probabilities:z.record(z.string(),z.number()),confidence:z.number()});
++const noulAnswer=z.object({type:z.literal('noul'),noul:z.number()});
++const responseSchema=z.object({model:z.string(),answers:z.record(z.string(),z.unknown()),usage:z.object({input_tokens:z.number(),output_tokens:z.number()})});
++
++export type SafetyProviderOutcome={ok:true;model:string;answers:Record<string,unknown>;usage:{inputTokens:number;outputTokens:number}}|{ok:false;reason:SafetyUnavailableReason};
++
++/** One request: every question sees the same state and is evaluated in parallel. */
++export async function callSafetyProvider(questions:Record<string,unknown>,fetcher:typeof fetch=fetch):Promise<SafetyProviderOutcome> {
++ if(!publishSafetyConfigured()) return {ok:false,reason:'SAFETY_NOT_CONFIGURED'};
++ let response:Response;
++ try {
++  response=await fetcher('https://api.typesafe.ai/v1/systemone',{
++   method:'POST',redirect:'error',
++   headers:{Authorization:`Bearer ${process.env.TYPESAFE_API_KEY}`,'Content-Type':'application/json'},
++   // The state is carried inside each question so a candidate is judged with its own
++   // context; there is no shared document to send.
++   body:JSON.stringify({state:'Publication safety review. Every question carries its own candidate and context.',model:SAFETY_POLICY.model,questions}),
++   signal:AbortSignal.timeout(SAFETY_POLICY.timeoutMs),
++  });
++ }catch {return {ok:false,reason:'SAFETY_PROVIDER_UNAVAILABLE'};}
++ if(response.status===401||response.status===403) return {ok:false,reason:'SAFETY_PROVIDER_AUTH'};
++ if(response.status===422) return {ok:false,reason:'SAFETY_PROVIDER_REJECTED'};
++ if(response.status===429||response.status===529) return {ok:false,reason:'SAFETY_PROVIDER_RATE_LIMITED'};
++ if(!response.ok) return {ok:false,reason:'SAFETY_PROVIDER_UNAVAILABLE'};
++ let parsed;
++ try {parsed=responseSchema.safeParse(await response.json());}catch {return {ok:false,reason:'SAFETY_PROVIDER_MALFORMED'};}
++ if(!parsed.success) return {ok:false,reason:'SAFETY_PROVIDER_MALFORMED'};
++ return {ok:true,model:parsed.data.model,answers:parsed.data.answers,usage:{inputTokens:parsed.data.usage.input_tokens,outputTokens:parsed.data.usage.output_tokens}};
++}
++
++/** Policy, kept apart from the judgments so a threshold change needs no new inference. */
++export function classify(candidates:SafetyCandidate[],answers:Record<string,unknown>):SafetyFinding[] {
++ const findings:SafetyFinding[]=[];
++ for(const candidate of candidates){
++  const kind=choiceAnswer.safeParse(answers[`kind_${candidate.id}`]);
++  const exposure=scoreAnswer.safeParse(answers[`exposure_${candidate.id}`]);
++  if(!kind.success||!exposure.success) continue;
++  const secretProbability=kind.data.probabilities.live_secret??0;
++  const severity=secretProbability>=SAFETY_POLICY.blockSecretProbability&&exposure.data.score>=SAFETY_POLICY.blockExposureScore?'blocking'
++   :secretProbability>=SAFETY_POLICY.warnSecretProbability?'warning':null;
++  if(!severity) continue;
++  findings.push({id:candidate.id,path:candidate.path,line:candidate.line,identifier:candidate.identifier,redacted:candidate.redacted,
++   kind:(SECRET_KINDS as readonly string[]).includes(kind.data.choice)?kind.data.choice as SecretKind:'not_sensitive',
++   secretProbability,kindConfidence:kind.data.confidence,exposure:exposure.data.score,severity});
++ }
++ const personal=noulAnswer.safeParse(answers.personal_data);
++ // Personal data warns and never blocks: a public directory or team page is a
++ // legitimate publish, and this judgment cannot tell one from a leaked client list.
++ if(personal.success&&personal.data.noul>=SAFETY_POLICY.warnPersonalProbability) findings.push({
++  id:'personal_data',path:'(bundle)',line:0,identifier:null,redacted:'—',
++  kind:'not_sensitive',secretProbability:0,kindConfidence:0,exposure:personal.data.noul,severity:'warning',
++ });
++ return findings.sort((a,b)=>(a.severity===b.severity?0:a.severity==='blocking'?-1:1)||b.secretProbability-a.secretProbability||a.id.localeCompare(b.id));
++}
++/** Binds an acknowledgement to exactly the findings a person was shown, the way
++ *  expectedPublicationRevision binds a publish to the revision it reviewed. */
++export function findingsDigest(findings:SafetyFinding[]){
++ const identity=findings.map(f=>`${f.id}:${f.severity}:${f.kind}`).sort();
++ return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
++}
++
++export async function reviewPublicPublish(manifest:ArtifactManifest,fetcher:typeof fetch=fetch):Promise<SafetyReview> {
++ if(!publishSafetyEnabled()) return {status:'unavailable',digest:null,findings:[],reason:'SAFETY_DISABLED',model:null,usage:null,evaluated:0};
++ const candidates=findCandidates(manifest);
++ const sample=personalDataSample(manifest,candidates);
++ const questions=buildQuestions(candidates,sample);
++ if(!Object.keys(questions).length) return {status:'clear',digest:null,findings:[],model:null,usage:null,evaluated:0};
++ const outcome=await callSafetyProvider(questions,fetcher);
++ if(!outcome.ok) return {status:'unavailable',digest:null,findings:[],reason:outcome.reason,model:null,usage:null,evaluated:candidates.length};
++ const findings=classify(candidates,outcome.answers);
++ if(!findings.length) return {status:'clear',digest:null,findings:[],model:outcome.model,usage:outcome.usage,evaluated:candidates.length};
++ const found={digest:findingsDigest(findings),findings,model:outcome.model,usage:outcome.usage,evaluated:candidates.length};
++ return findings.some(f=>f.severity==='blocking')?{status:'review',...found}:{status:'warn',...found};
++}
++export function safetyReviewFailure(review:SafetyFound<'review'>,confirmUrl:string):ApiFailure {
++ return new ApiFailure(403,'PUBLISH_SAFETY_REVIEW','This looks like it contains a live credential. Open the project on live.link to review what was found, then publish again to confirm.',
++  {safetyDigest:review.digest,findings:review.findings,confirmUrl});
++}
+-- 
+2.43.0
+

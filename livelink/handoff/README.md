@@ -11,6 +11,9 @@ to be applied by Codex with `git am` (authorship is preserved). Order matters.
 | `0003` backfill 21 production-applied migrations + matching SQL tests | `main` after #68 merges | branch `claude/migration-alignment`, push, PR |
 | `0004` public CLI + skill release pipeline (slice 3) | `main` after #68 merges (independent of 0002/0003) | branch `claude/cli-distribution`, push, PR; merge after review |
 | `0005` publish CLI discovery: live-link 0.1.0 published | on top of `0004` | branch `claude/cli-publish-0.1.0`, push, PR; its `published-cli` job stays red until the pin is on npm; tag its head `cli-v0.1.0` to release, then re-run CI, then merge (see docs/operations/CLI_RELEASE.md) |
+| `0007` publish-safety gate for public publication (new brief, not queued) | current `main` (8d4d18a) | branch `claude/publish-safety-gate`, push, PR; flag off, merges independently of the slice queue |
+
+0007 verified on Node 24.21: 32 new tests, workspace typecheck, eslint with zero warnings, 1,235 unit tests in 105 files, and both production builds; applies cleanly onto main at 8d4d18a. No live TypeSafe call has been made and no credential is configured. Brief: docs/plans/PUBLISH_SAFETY_GATE.md.
 
 0004/0005 verified in Claude's session on Node 24.21: workspace typecheck, eslint --max-warnings 0, 249 unit tests, 20 CLI process tests, 45 ops tests, both production builds, and the offline distribution dry run (`pnpm release:build` + `verify-distribution.mjs --dry-run`) passing. Secrets required before tagging: `DISTRIBUTION_REPO_TOKEN` (live-link) and `NPM_TOKEN` (live-link-skill).
 
